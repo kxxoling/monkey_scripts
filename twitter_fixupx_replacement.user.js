@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X FixupX Replacement
 // @namespace    https:/windrunner.me
-// @version      1.4.0
-// @description  Link a post to fixupx.com instead of x.com when it mixes a video with photos, or has no media of its own but quotes a post with multiple images or a video
+// @version      1.5.0
+// @description  Link a post to fixupx.com instead of x.com when it has multiple photos or a video, or quotes a post that does
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        none
@@ -15,7 +15,7 @@
   const LOG = (...args) => console.log('[FixupX]', ...args);
 
   const FIXUPX = 'https://fixupx.com';
-  // From this many photos on a post counts as having media, a video or GIF is enough on its own
+  // From this many photos on a post, it is worth linking to fixupx. A video or GIF is enough on its own
   const MIN_PHOTOS = 2;
 
   // /{user}/status/{id}, the address of a post itself
@@ -97,8 +97,7 @@
     return !!link && !/\/status/.test(link.getAttribute('href'));
   }
 
-  // The media of the post shown in a scope: how many photos it has, whether they are linked, and whether it has
-  // a video. The links to the media carry the id of the post they belong to, which keeps the media of a post
+  // The media of the post shown in a scope: how many photos it has and whether it has a video. The links to the media carry the id of the post they belong to, which keeps the media of a post
   // apart from that of the posts shown inside it
   function getMedia(scope, excluded, post) {
     const id = POST_PATH.exec(pathOf(post))[1];
@@ -113,11 +112,11 @@
     // Without a link for each photo to count, count the photos themselves
     const photos = links.size || getOwn(scope, excluded, PHOTO_IMAGE).length;
     const shown = getOwn(scope, excluded, VIDEO).some((media) => !isAvatar(media));
-    return { photos, linked: links.size > 0, video: linkedVideo || shown };
+    return { photos, video: linkedVideo || shown };
   }
 
-  // Several photos or a video: the media a quoted post needs for the post quoting it to be linked to fixupx
-  const hasMedia = ({ photos, video }) => photos >= MIN_PHOTOS || video;
+  // Several photos or a video: what a post needs to be linked to fixupx, x.com shows them only one by one
+  const needsFixupx = ({ photos, video }) => photos >= MIN_PHOTOS || video;
 
   // Points a link at fixupx. The mark keeps the address the link had, and tells a link of this script from one on
   // a node that X reuses for another entry, whose link X has changed on its own already
@@ -139,9 +138,9 @@
     return null;
   }
 
-  // Links the post of an entry to fixupx in two cases: a video next to photos of its own, or no media of its own
-  // but a quoted post with some, which fixupx shows on the address of the post quoting it. A post with photos
-  // only, or a video only, is left to x.com
+  // Links the post of an entry to fixupx when it has several photos or a video of its own, or shows a quoted
+  // post that has, which fixupx shows on the address of the post quoting it. A post with a single photo, or
+  // none, is left to x.com
   function process(entry) {
     const links = getPostLinks(entry);
     const quotes = getQuotes(entry, links);
@@ -150,12 +149,10 @@
     // Not rendered far enough to tell the post from the posts quoted in it
     if (!post) return;
 
-    // Only photos have links to them, the image a video is shown through has none
     const own = getMedia(entry, cards, post);
-    const mixed = own.video && own.linked;
-    const quoting = !hasMedia(own) &&
-      quotes.some(({ card, link }) => hasMedia(getMedia(card, cards.filter((other) => other !== card), link)));
-    if (mixed || quoting) {
+    const quoted = quotes.some(({ card, link }) =>
+      needsFixupx(getMedia(card, cards.filter((other) => other !== card), link)));
+    if (needsFixupx(own) || quoted) {
       setReplaced(post);
       return;
     }
