@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X FixupX Replacement
 // @namespace    https:/windrunner.me
-// @version      1.5.0
-// @description  Link a post to fixupx.com instead of x.com when it has multiple photos or a video, or quotes a post that does
+// @version      1.6.0
+// @description  Link a post to fixupx.com instead of x.com when it has multiple photos or a video, or shows a quoted post with any photo or video
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        none
@@ -26,9 +26,11 @@
   // Photos are hosted under /media/ and avatars under /profile_images/. This is where X keeps its files rather
   // than structure of the page, so photos are counted this way only when there are no links to them to count
   const PHOTO_IMAGE = 'img[src*="pbs.twimg.com/media/"]';
-  // A video or GIF plays in a video element. Until the player is there, a quoted post shows its video as an image
-  // in a timeline: the name of that image is a convention of X's servers as well, so it is the lesser sign
+  // A video or GIF plays in a video element. Until the player is there, X shows a video as an image in a
+  // timeline: the name of that image is a convention of X's servers as well, so it is the lesser sign
   const VIDEO = 'video, img[src*="video_thumb"], img[srcset*="video_thumb"]';
+  // Anything showing a photo or a video of a quoted post
+  const QUOTED_MEDIA = 'video, img[src*="pbs.twimg.com/media/"], img[src*="video_thumb"], img[srcset*="video_thumb"]';
   // Set on a replaced link, with the address it had before
   const MARK = 'data-fixupx';
 
@@ -52,38 +54,23 @@
       .filter((article) => !article.parentElement || !article.parentElement.closest('article'));
   }
 
-  // The quoted posts of an entry, each with the card linking to it. The card is what acts as a link around the
-  // article of the quoted post, or failing that the closest thing around it holding a link to a post. A retweet
-  // wraps its post in an article as well, but that one holds every link of the entry, a quoted post never does
-  function getQuotes(entry, links) {
-    const quotes = [];
-    for (const article of entry.querySelectorAll('article')) {
-      let card = article.parentElement && article.parentElement.closest('[role="link"]');
-      if (!card || card === entry || !entry.contains(card)) {
-        card = article;
-        while (card !== entry && !getPostLinks(card).length) card = card.parentElement;
-      }
-      // Nothing is judged before the post of the entry has a link of its own outside of the card
-      if (card === entry || !links.some((link) => !card.contains(link))) continue;
-      const link = getPostLinks(card)[0];
-      if (link && !quotes.some((quote) => quote.card === card)) quotes.push({ card, link });
-    }
-    return quotes;
-  }
-
-  // The link to the post of the entry itself, among the ones outside the cards of its quoted posts. There is
-  // usually one, the timestamp. Should there be more, the media of the post tell it apart, or the address of the
-  // page on the page of a post
-  function getPostLink(entry, links, cards) {
-    if (links.length < 2) return links[0] || null;
-    const ids = new Set();
+  // The post shown in an entry, with the article holding it and the articles quoted in it. Everything the post
+  // has itself lies outside the articles nested in the one holding it: a quoted post is an article nested in the
+  // post quoting it, and a post may quote one that quotes another. A retweet the other way round wraps its post
+  // in an article of its own, below its "reposted" line, so the post of a retweet is looked for one level in
+  function getPost(entry) {
     const opened = POST_PATH.exec(location.pathname);
-    if (opened) ids.add(opened[1]);
-    for (const link of entry.querySelectorAll('a[href]')) {
-      const match = MEDIA_PATH.exec(pathOf(link));
-      if (match && !inside(link, cards)) ids.add(match[1]);
+    for (const scope of [entry, ...entry.querySelectorAll('article')]) {
+      // The outermost of the nested articles comes first, so a retweet is found before the posts quoted in it
+      const nested = Array.from(scope.querySelectorAll('article'));
+      const links = getPostLinks(scope).filter((link) => !inside(link, nested));
+      if (!links.length) continue;
+      // Usually there is the timestamp alone. Should a post link to another post, the one of the page open is
+      // the post itself
+      const post = links.find((link) => opened && POST_PATH.exec(pathOf(link))[1] === opened[1]) || links[0];
+      return { scope, nested, post };
     }
-    return links.find((link) => ids.has(POST_PATH.exec(pathOf(link))[1])) || links[0];
+    return null;
   }
 
   // The elements inside a scope that are not part of the posts nested in it
@@ -97,8 +84,8 @@
     return !!link && !/\/status/.test(link.getAttribute('href'));
   }
 
-  // The media of the post shown in a scope: how many photos it has and whether it has a video. The links to the media carry the id of the post they belong to, which keeps the media of a post
-  // apart from that of the posts shown inside it
+  // The media of the post itself: how many photos it has and whether it has a video. The links to the media
+  // carry the id of the post they belong to, which keeps them apart from the media of the posts quoted in it
   function getMedia(scope, excluded, post) {
     const id = POST_PATH.exec(pathOf(post))[1];
     const links = new Set();
@@ -115,8 +102,22 @@
     return { photos, video: linkedVideo || shown };
   }
 
-  // Several photos or a video: what a post needs to be linked to fixupx, x.com shows them only one by one
+  // Several photos or a video: what the media of a post itself needs to be linked to fixupx, x.com shows them
+  // only one by one. A single photo is left to x.com, which shows it whole
   const needsFixupx = ({ photos, video }) => photos >= MIN_PHOTOS || video;
+
+  // Whether a post shows a quoted post with a photo or a video: the links to the media of another post, or an
+  // image or a player inside the quoted articles on any depth. x.com shows the photo of a quoted post only as a
+  // small preview and its video not at all
+  function hasQuotedMedia(scope, nested, post) {
+    const id = POST_PATH.exec(pathOf(post))[1];
+    const linked = Array.from(scope.querySelectorAll('a[href]')).some((link) => {
+      const match = MEDIA_PATH.exec(pathOf(link));
+      return match && match[1] !== id;
+    });
+    return linked || nested.some((article) =>
+      Array.from(article.querySelectorAll(QUOTED_MEDIA)).some((media) => !isAvatar(media)));
+  }
 
   // Points a link at fixupx. The mark keeps the address the link had, and tells a link of this script from one on
   // a node that X reuses for another entry, whose link X has changed on its own already
@@ -139,20 +140,16 @@
   }
 
   // Links the post of an entry to fixupx when it has several photos or a video of its own, or shows a quoted
-  // post that has, which fixupx shows on the address of the post quoting it. A post with a single photo, or
-  // none, is left to x.com
+  // post with a photo or a video, which fixupx shows on the address of the post quoting it. A post with a single
+  // photo, or none, and nothing quoted is left to x.com. A retweet is judged as the post retweeted
   function process(entry) {
-    const links = getPostLinks(entry);
-    const quotes = getQuotes(entry, links);
-    const cards = quotes.map((quote) => quote.card);
-    const post = getPostLink(entry, links.filter((link) => !inside(link, cards)), cards);
     // Not rendered far enough to tell the post from the posts quoted in it
-    if (!post) return;
+    const found = getPost(entry);
+    if (!found) return;
+    const { scope, nested, post } = found;
 
-    const own = getMedia(entry, cards, post);
-    const quoted = quotes.some(({ card, link }) =>
-      needsFixupx(getMedia(card, cards.filter((other) => other !== card), link)));
-    if (needsFixupx(own) || quoted) {
+    // Only photos have links to them, the image a video is shown through has none
+    if (needsFixupx(getMedia(scope, nested, post)) || hasQuotedMedia(scope, nested, post)) {
       setReplaced(post);
       return;
     }
